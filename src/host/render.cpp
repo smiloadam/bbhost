@@ -13554,7 +13554,7 @@ const GxStagePlan& stage_plan(const gcn::TranslateResult& meta, const GxStageRec
         own.ndesc = st.ndesc;
         for (const gcn::ImageBinding& b : meta.images) own.images.push_back(plan_binding(b.path, st, b.r128 ? 4 : 8));
         for (const gcn::SamplerBinding& b : meta.samplers) own.samplers.push_back(plan_binding(b.path, st, 4));
-        for (const gcn::BufferBinding& b : meta.buffers) own.buffers.push_back(plan_binding(b.path, st, b.indexed || b.ranged ? 4 : 2));
+        for (const gcn::BufferBinding& b : meta.buffers) own.buffers.push_back(plan_binding(b.path, st, b.pointer ? 2 : 4));
         return own;
     }
     const GxStagePlan& plan = stage_plan_impl(meta, st);
@@ -13605,7 +13605,7 @@ const GxStagePlan& stage_plan_impl(const gcn::TranslateResult& meta, const GxSta
         plan->ndesc = st.ndesc;
         for (const gcn::ImageBinding& b : meta.images) plan->images.push_back(plan_binding(b.path, st, b.r128 ? 4 : 8));
         for (const gcn::SamplerBinding& b : meta.samplers) plan->samplers.push_back(plan_binding(b.path, st, 4));
-        for (const gcn::BufferBinding& b : meta.buffers) plan->buffers.push_back(plan_binding(b.path, st, b.indexed || b.ranged ? 4 : 2));
+        for (const gcn::BufferBinding& b : meta.buffers) plan->buffers.push_back(plan_binding(b.path, st, b.pointer ? 2 : 4));
         plan->all_records = true;
         for (const GxBindingPlan& b : plan->images) plan->all_records = plan->all_records && b.source != GxBindingPlan::kFallback;
         for (const GxBindingPlan& b : plan->samplers) plan->all_records = plan->all_records && b.source != GxBindingPlan::kFallback;
@@ -18157,6 +18157,40 @@ __attribute__((noinline)) void note_cb_lookups(int why, std::uint64_t base, VkDe
                  t_draw_pipeline ? t_draw_pipeline : "?");
 }
 
+// BBHOST_CB_RANGE=0: a constant buffer read past its V#'s range reads what lies after it, as before.
+const bool g_cb_range = [] {
+    const char* e = std::getenv("BBHOST_CB_RANGE");
+    return !(e && e[0] == '0');
+}();
+
+// BBHOST_CB_RANGE_LOG=1 (tooling): every short binding - a buffer whose V# holds fewer bytes than its shader reads -
+// once per pipeline, binding and sizes, with how it was bound: "zeros" (a copy with zeros past its range) or the path
+// that read past it. Counted by path, the counts logged every 600 short bindings.
+__attribute__((noinline)) void note_short_cb(std::size_t i, std::uint64_t base, std::uint64_t held, std::uint64_t bytes, const char* how) {
+    static const bool on = [] {
+        const char* e = std::getenv("BBHOST_CB_RANGE_LOG");
+        return e && e[0] == '1';
+    }();
+    if (!on) return;
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    static std::map<std::string, std::uint64_t> by_how;
+    static std::uint64_t n = 0;
+    std::lock_guard<std::mutex> lk(mu);
+    ++by_how[how];
+    char key[192];
+    std::snprintf(key, sizeof(key), "%s buffer %zu: %llu of %llu bytes, %s", t_draw_pipeline ? t_draw_pipeline : "?", i,
+                  static_cast<unsigned long long>(held), static_cast<unsigned long long>(bytes), how);
+    if (seen.size() < 256 && seen.insert(key).second)
+        host_log("cb range: short binding at flip %llu: %s (base 0x%llx)", static_cast<unsigned long long>(hle_video_flip_count()), key,
+                 static_cast<unsigned long long>(base));
+    if (++n % 600 == 0) {
+        std::string line;
+        for (const auto& [k, v] : by_how) line += "; " + k + " " + std::to_string(v);
+        host_log("cb range: %llu short bindings%s", static_cast<unsigned long long>(n), line.c_str());
+    }
+}
+
 void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t* user, gcn::StageParams& params,
                            std::vector<VkDescriptorBufferInfo>& infos, const GxStageRecords* gx = nullptr, bool exact = false,
                            std::uint32_t* records = nullptr, std::uint64_t* bases = nullptr) {
@@ -18190,7 +18224,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         std::uint32_t words[4] = {};
         // A pointer buffer reads a whole table, which only the commit builds.
         const bool resolved = b.pointer ? resolve_resource_impl(b.path, user, 2, words)
-                                        : resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, user, gx, b.indexed || b.ranged ? 4 : 2, words);
+                                        : resolve_via_plan(plan ? &plan->buffers[i] : nullptr, b.path, user, gx, 4, words);
         // A V# read by index is read anywhere in its records (count x stride),
         // in dwords; its stride and word 3 go into the params block.
         VkDeviceSize bytes = static_cast<VkDeviceSize>(b.max_dw) * 4;
@@ -18231,6 +18265,20 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         const std::uint64_t hi = b.pointer ? words[1] : (words[1] & 0xff);
         const std::uint64_t base = resolved ? static_cast<std::uint64_t>(words[0]) | (hi << 32) : 0;
         if (bases) bases[i] = base;
+        // A buffer read at fixed offsets whose V# holds fewer bytes than the
+        // shader reads: GCN returns 0 for a dword at or past the V#'s range,
+        // where a binding of `bytes` reads whatever lies after the buffer. One
+        // map shader reads the fifth dword of a 16-byte buffer (bb10e440: how
+        // much light its G-buffer takes); GX renames that buffer into its
+        // upload heap at every draw, so the dword was another draw's constant,
+        // a different one each frame, and an archway flickered between three
+        // brightnesses. Such a binding takes a copy of its own, 0 past `held`.
+        // (Reads by index or at a run-time offset are checked in the shader.)
+        VkDeviceSize held = bytes;
+        if (g_cb_range && resolved && base && words[2] && !b.pointer && !b.indexed && !b.ranged && !b.written)
+            held = std::min<VkDeviceSize>(bytes, gcn::vsharp_range_dwords(words[1], words[2]) * 4);
+        const bool cut_short = held < bytes;
+        bool zeroed = false;
         // The run batching: the copy an earlier draw of this run took of the buffer (CbRunEntry). Its compare mode
         // resolves the binding as before and checks it against that copy (`run_at`).
         std::uint64_t run_at = ~0ull;
@@ -18335,7 +18383,10 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 }
                 return false;
             }();
-            if (bound) continue;
+            if (bound) {
+                if (cut_short) note_short_cb(i, base, held, bytes, "home (its class's room after it)");
+                continue;
+            }
         }
         int outcome = !base ? kNoBase : (base & 3) || !shape ? kUnaligned : kUnmapped;
         // Past the longest binding the range takes the page table: no one buffer need hold it.
@@ -18351,7 +18402,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
         // with it, which host/gxvk_arena.cpp proves as it binds - with no
         // copy-version, window, twin or pending-write lookup and no snapshot.
         bool in_heap = false;
-        if (outcome == kUnmapped && arena_here() && gxvk::arena_bind(base, bytes, g.flushes, gxvk::kUseConstant, b.written))
+        if (outcome == kUnmapped && !cut_short && arena_here() && gxvk::arena_bind(base, bytes, g.flushes, gxvk::kUseConstant, b.written))
             in_heap = heap_located_locked(base, bytes, loc);  // (one it does not bind is counted there)
         // The rest of GX's upload heap (stage 1d.1, BBHOST_GXVK_HEAP_SNAP=1): a
         // renamed copy is snapshotted below with the lookups' answers known - no
@@ -18612,6 +18663,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                                          b.pointer ? ", a pointer" : "");
                 realign = realign || glitch_snapshot_draw();  // BBHOST_GLITCH_SNAPSHOT: the bytes as recorded
             }
+            if (cut_short && !in_heap && !in_window && !gpu_pending()) realign = true;  // its zeros need a copy
             if (b.written || twin) realign = false;  // stores go to the guest memory (or its twin), never to a copy
             static DevBuffer scratch;
             static VkDeviceSize scratch_next = 0;
@@ -18671,7 +18723,7 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                 // since (the report's "changed"); =compare: shares only a copy
                 // whose bytes still match, and copies again otherwise. Both
                 // read the write-combined ring back: slow, for checks.
-                const int dedupe = cb_dedupe_mode();
+                const int dedupe = cut_short ? 0 : cb_dedupe_mode();  // (a copy with zeros serves no other binding)
                 SnapMemo* memo = nullptr;
                 // Pushed (`exact`), each draw's ranges go into the command
                 // buffer anyway: the snapshot is bound where it is.
@@ -18753,7 +18805,8 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                         ListNotes& ln = *t_run_draw->list;
                         list_cb_memo::Entry& am = memo_tab[((copy_from >> 4) ^ (copy_from >> 13)) & 511];
                         const list_cb_memo::Share share =
-                            list_cb_memo::shares(am, copy_from, bytes, copy_bytes, ln.call_flip,
+                            cut_short ? list_cb_memo::Share::kNo
+                                      : list_cb_memo::shares(am, copy_from, bytes, copy_bytes, ln.call_flip,
                                                  [](std::uint32_t seg) { return g_list_arena.lap[seg].load(std::memory_order_acquire); });
                         if (share == list_cb_memo::Share::kChanged) bump(g_list_arena.changed);
                         if (share == list_cb_memo::Share::kYes && list_cb_keep(am.seg, am.lap, ln)) {
@@ -18766,7 +18819,12 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                             }
                             std::memcpy(static_cast<std::uint8_t*>(g_list_arena.ring->map) + g_list_arena.base + at,
                                         reinterpret_cast<const void*>(static_cast<std::uintptr_t>(copy_from)), copy_bytes);
-                            am = list_cb_memo::make(copy_from, copy_bytes, bytes, ln.call_flip, t_list_cb.lap, t_list_cb.seg, at);
+                            if (cut_short) {
+                                std::memset(static_cast<std::uint8_t*>(g_list_arena.ring->map) + g_list_arena.base + at + held, 0, copy_bytes - held);
+                                zeroed = true;
+                            }
+                            else
+                                am = list_cb_memo::make(copy_from, copy_bytes, bytes, ln.call_flip, t_list_cb.lap, t_list_cb.seg, at);
                         }
                         const bool whole = whole_ring;
                         const VkDeviceSize in_ring = g_list_arena.base + at;  // (the arena lies in the ring's buffer)
@@ -18858,6 +18916,10 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                                 reinterpret_cast<const void*>(static_cast<std::uintptr_t>(copy_from)), copy_bytes);
                     // (A snapshot's range holds no copy-back: the lookup above said so.)
                     if (!snapshot && !known) copy_versions_overlay_locked(base, bytes, static_cast<std::uint8_t*>(scratch.map) + at);
+                    if (cut_short) {
+                        std::memset(static_cast<std::uint8_t*>(scratch.map) + at + held, 0, copy_bytes - held);
+                        zeroed = true;
+                    }
                     // A snapshot binds the whole ring and is found by its
                     // dword bias: one descriptor for all of them. Bound at its
                     // own offset, every snapshot was a descriptor set never
@@ -18969,6 +19031,9 @@ void resolve_stage_buffers(const gcn::TranslateResult& meta, const std::uint32_t
                          b.indexed ? ", indexed" : b.ranged ? ", read at a run-time offset" : "");
             }
         }
+        if (cut_short)
+            note_short_cb(i, base, held, bytes, zeroed ? "zeros" : outcome != kBound ? "the page table" : in_heap ? "GX's arena" : in_window ? "a window"
+                                                : version != kCopyVersionNone ? "a copy version" : "in place (a GPU write pending)");
         if (!run_part()) ++outcomes[outcome];
         if (run_digest_on()) {
             // One in the GX ring (a table GX built, placed apart by a part and
